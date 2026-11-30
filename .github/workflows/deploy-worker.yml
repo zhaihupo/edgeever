@@ -3,7 +3,7 @@ name: Deploy EdgeEver Worker
 # 每次 main 变更（包括 Update deployed EdgeEver 同步上游后的 push）自动部署到 Cloudflare。
 # 与 Cloudflare Workers Builds 二选一：启用本工作流后不要再连接 Workers Builds，避免双重部署。
 # 线上已存在的 EDGE_EVER_AUTH_PASSWORD Secret 由部署脚本自动保留，CI 不接触密码明文。
-# 认证：CF_REFRESH_TOKEN 换取短期 access token；token 轮换后 refresh token 仍可重复使用。
+# 认证：CF_REFRESH_TOKEN 换取短期 access token；每次交换后把轮换的新 token 写回 Secret。
 
 on:
   push:
@@ -33,30 +33,6 @@ jobs:
       EDGE_EVER_DEPLOYMENT_METHOD: github_actions
 
     steps:
-      - name: Exchange refresh token for Cloudflare access token
-        id: cf_auth
-        env:
-          CF_REFRESH_TOKEN: ${{ secrets.CF_REFRESH_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${CF_REFRESH_TOKEN}" ]; then
-            echo "::error::CF_REFRESH_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CF_REFRESH_TOKEN 的 secret。"
-            exit 1
-          fi
-          response=$(curl --fail --silent --show-error --max-time 20 \
-            -X POST 'https://dash.cloudflare.com/oauth2/token' \
-            -H 'Content-Type: application/x-www-form-urlencoded' \
-            --data-urlencode 'grant_type=refresh_token' \
-            --data-urlencode 'client_id=54d11594-84e4-41aa-b438-e81b8fa78ee7' \
-            --data-urlencode "refresh_token=${CF_REFRESH_TOKEN}")
-          access_token=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
-          if [ -z "$access_token" ]; then
-            echo "::error::Cloudflare token 交换失败"
-            exit 1
-          fi
-          echo "::add-mask::$access_token"
-          echo "CLOUDFLARE_API_TOKEN=$access_token" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v5
 
       - uses: oven-sh/setup-bun@v2
@@ -74,6 +50,60 @@ jobs:
             [ "$attempt" = "3" ] && exit 1
             sleep "$((15 * attempt))"
           done
+
+      - name: Exchange refresh token for Cloudflare access token
+        id: cf_auth
+        env:
+          CF_REFRESH_TOKEN: ${{ secrets.CF_REFRESH_TOKEN }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CF_REFRESH_TOKEN}" ]; then
+            echo "::error::CF_REFRESH_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CF_REFRESH_TOKEN 的 secret。"
+            exit 1
+          fi
+          response=$(curl --fail --silent --show-error --max-time 20 \
+            -X POST 'https://dash.cloudflare.com/oauth2/token' \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode 'grant_type=refresh_token' \
+            --data-urlencode 'client_id=54d11594-84e4-41aa-b438-e81b8fa78ee7' \
+            --data-urlencode "refresh_token=${CF_REFRESH_TOKEN}")
+          access_token=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+          next_refresh=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("refresh_token",""))')
+          if [ -z "$access_token" ]; then
+            echo "::error::Cloudflare token 交换失败"
+            exit 1
+          fi
+          echo "::add-mask::$access_token"
+          echo "CLOUDFLARE_API_TOKEN=$access_token" >> "$GITHUB_ENV"
+
+          # Cloudflare 每次交换都会轮换 refresh_token。把新 token 加密写回 GitHub
+          # Secret，保证下一次运行仍可换取 access token（永久免维护）。
+          if [ -n "$next_refresh" ] && [ -n "${GH_PAT}" ]; then
+            echo "::add-mask::$next_refresh"
+            key_json=$(curl --fail --silent --show-error --max-time 20 \
+              -H "Authorization: Bearer ${GH_PAT}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/public-key")
+            node - "$next_refresh" "$key_json" <<'NODE'
+          const nacl = require('tweetnacl');
+          const sealedbox = require('tweetnacl-sealedbox-js');
+          const fs = require('fs');
+          const [, , value, keyJson] = process.argv;
+          const key = JSON.parse(keyJson);
+          const bin = Uint8Array.from(Buffer.from(key.key, 'base64'));
+          const sealed = sealedbox.seal(Buffer.from(value), bin);
+          fs.writeFileSync('/tmp/cf-secret.json', JSON.stringify({
+            encrypted_value: Buffer.from(sealed).toString('base64'),
+            key_id: key.key_id,
+          }));
+          NODE
+            curl --fail --silent --show-error --max-time 20 -X PUT \
+              -H "Authorization: Bearer ${GH_PAT}" \
+              -H 'Content-Type: application/json' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/CF_REFRESH_TOKEN" \
+              --data-binary @/tmp/cf-secret.json > /dev/null
+            echo "[ok] rotated CF_REFRESH_TOKEN secret"
+          fi
 
       - name: Build (typecheck + web + worker)
         run: bun run build:cloudflare
