@@ -33,18 +33,16 @@ jobs:
       EDGE_EVER_DEPLOYMENT_METHOD: github_actions
 
     steps:
-      - name: Check refresh token
-        if: secrets.CF_REFRESH_TOKEN == ''
-        run: |
-          echo "::error::CF_REFRESH_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CF_REFRESH_TOKEN 的 secret。"
-          exit 1
-
       - name: Exchange refresh token for Cloudflare access token
         id: cf_auth
         env:
           CF_REFRESH_TOKEN: ${{ secrets.CF_REFRESH_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${CF_REFRESH_TOKEN}" ]; then
+            echo "::error::CF_REFRESH_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CF_REFRESH_TOKEN 的 secret。"
+            exit 1
+          fi
           response=$(curl --fail --silent --show-error --max-time 20 \
             -X POST 'https://dash.cloudflare.com/oauth2/token' \
             -H 'Content-Type: application/x-www-form-urlencoded' \
