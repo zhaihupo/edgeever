@@ -81,22 +81,13 @@ jobs:
           # Secret，保证下一次运行仍可换取 access token（永久免维护）。
           if [ -n "$next_refresh" ] && [ -n "${GH_PAT}" ]; then
             echo "::add-mask::$next_refresh"
-            key_json=$(curl --fail --silent --show-error --max-time 20 \
+            curl --fail --silent --show-error --max-time 20 \
               -H "Authorization: Bearer ${GH_PAT}" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/public-key")
-            node - "$next_refresh" "$key_json" <<'NODE'
-          const nacl = require('tweetnacl');
-          const sealedbox = require('tweetnacl-sealedbox-js');
-          const fs = require('fs');
-          const [, , value, keyJson] = process.argv;
-          const key = JSON.parse(keyJson);
-          const bin = Uint8Array.from(Buffer.from(key.key, 'base64'));
-          const sealed = sealedbox.seal(Buffer.from(value), bin);
-          fs.writeFileSync('/tmp/cf-secret.json', JSON.stringify({
-            encrypted_value: Buffer.from(sealed).toString('base64'),
-            key_id: key.key_id,
-          }));
-          NODE
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/secrets/public-key" \
+              -o /tmp/gh-key.json
+            node scripts/vendor/secretbox/seal.cjs \
+              "$(printf '%s' "$next_refresh" | base64 -w0)" \
+              /tmp/gh-key.json /tmp/cf-secret.json
             curl --fail --silent --show-error --max-time 20 -X PUT \
               -H "Authorization: Bearer ${GH_PAT}" \
               -H 'Content-Type: application/json' \
