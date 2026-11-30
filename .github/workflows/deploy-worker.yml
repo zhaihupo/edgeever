@@ -3,6 +3,7 @@ name: Deploy EdgeEver Worker
 # 每次 main 变更（包括 Update deployed EdgeEver 同步上游后的 push）自动部署到 Cloudflare。
 # 与 Cloudflare Workers Builds 二选一：启用本工作流后不要再连接 Workers Builds，避免双重部署。
 # 线上已存在的 EDGE_EVER_AUTH_PASSWORD Secret 由部署脚本自动保留，CI 不接触密码明文。
+# 认证：CF_REFRESH_TOKEN 换取短期 access token；token 轮换后 refresh token 仍可重复使用。
 
 on:
   push:
@@ -22,7 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: 731b59fd55aada749b6d394860b37c82
       EDGE_EVER_DEPLOYMENT_URL: https://edgeever.zamberhp.workers.dev
       EDGE_EVER_WORKER_NAME: edgeever
@@ -33,11 +33,31 @@ jobs:
       EDGE_EVER_DEPLOYMENT_METHOD: github_actions
 
     steps:
-      - name: Check deploy token
-        if: env.CLOUDFLARE_API_TOKEN == ''
+      - name: Check refresh token
+        if: secrets.CF_REFRESH_TOKEN == ''
         run: |
-          echo "::error::CLOUDFLARE_API_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CLOUDFLARE_API_TOKEN 的 secret。"
+          echo "::error::CF_REFRESH_TOKEN 未配置。请在仓库 Settings → Secrets and variables → Actions → New repository secret 添加名为 CF_REFRESH_TOKEN 的 secret。"
           exit 1
+
+      - name: Exchange refresh token for Cloudflare access token
+        id: cf_auth
+        env:
+          CF_REFRESH_TOKEN: ${{ secrets.CF_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          response=$(curl --fail --silent --show-error --max-time 20 \
+            -X POST 'https://dash.cloudflare.com/oauth2/token' \
+            -H 'Content-Type: application/x-www-form-urlencoded' \
+            --data-urlencode 'grant_type=refresh_token' \
+            --data-urlencode 'client_id=54d11594-84e4-41aa-b438-e81b8fa78ee7' \
+            --data-urlencode "refresh_token=${CF_REFRESH_TOKEN}")
+          access_token=$(printf '%s' "$response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+          if [ -z "$access_token" ]; then
+            echo "::error::Cloudflare token 交换失败"
+            exit 1
+          fi
+          echo "::add-mask::$access_token"
+          echo "CLOUDFLARE_API_TOKEN=$access_token" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v5
 
